@@ -630,7 +630,7 @@ function llm_drivers(): array
  * Настройки выбранного провайдера с проверкой обязательных полей.
  *
  * @param array<string, mixed> $cfg
- * @return array{name:string, label:string, driver:string, api_key:string, base_url:string, model:string, max_tokens:int, timeout:int, temperature:float, require_api_key:bool}
+ * @return array{name:string, label:string, driver:string, api_key:string, base_url:string, model:string, max_tokens:int, timeout:int, temperature:float, require_api_key:bool, headers:array<string,string>}
  */
 function active_provider(array $cfg, ?string $name = null): array
 {
@@ -674,6 +674,14 @@ function active_provider(array $cfg, ?string $name = null): array
 
     $label = (string) ($p['label'] ?? '');
 
+    // Дополнительные HTTP-заголовки провайдера (например, x-opencode-session).
+    $headers = [];
+    foreach ((array) ($p['headers'] ?? []) as $headerName => $headerValue) {
+        if (is_string($headerName) && $headerName !== '' && is_scalar($headerValue)) {
+            $headers[$headerName] = (string) $headerValue;
+        }
+    }
+
     return [
         'name' => $name,
         'label' => $label !== '' ? $label : $name,
@@ -685,6 +693,7 @@ function active_provider(array $cfg, ?string $name = null): array
         'timeout' => max(1, (int) ($p['timeout'] ?? 300)),
         'temperature' => (float) ($p['temperature'] ?? 0.2),
         'require_api_key' => $requireKey,
+        'headers' => $headers,
     ];
 }
 
@@ -735,6 +744,9 @@ function llm_openai_compatible(array $provider, string $system, string $user): s
     $headers = ['Content-Type: application/json'];
     if ((string) $provider['api_key'] !== '') {
         $headers[] = 'Authorization: Bearer ' . $provider['api_key'];
+    }
+    foreach ((array) ($provider['headers'] ?? []) as $headerName => $headerValue) {
+        $headers[] = $headerName . ': ' . $headerValue;
     }
 
     [$code, $raw] = http_request('POST', $url, $headers, (string) $body, (int) $provider['timeout']);

@@ -26,6 +26,22 @@ return [
             // 'temperature' => 0.2,
         ],
 
+        // OpenCode Go (подписка) и OpenCode Console (pay-as-you-go).
+        // Go:      base_url = https://opencode.ai/inference/go/openai/v1
+        //          обязателен x-opencode-session, иначе HTTP 400 MissingSessionID.
+        // Console: base_url = https://opencode.ai/inference/openai/v1
+        // Модели DeepSeek: deepseek-v4.1-flash, deepseek-v4-pro.
+        // 'opencode_go' => [
+        //     'label' => 'OpenCode Go',
+        //     'api_key' => getenv('OPENCODE_API_KEY') ?: 'oc_sk_...',
+        //     'base_url' => 'https://opencode.ai/inference/go/openai/v1',
+        //     'model' => 'deepseek-v4.1-flash',
+        //     'headers' => [
+        //         'x-opencode-session' => 'ses_gitlab_mr_review',
+        //         'User-Agent' => 'gitlab-mr-review/1.0',
+        //     ],
+        // ],
+
         // Примеры на будущее (сейчас не используются — раскомментируйте
         // и переключите ai_provider либо запускайте с --provider=имя):
         //
