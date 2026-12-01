@@ -67,6 +67,33 @@ return [
         // ],
     ],
 
+    // ===================== OMP-харнесс =====================
+    // Ревью может делать установленный omp: checkout MR, чтение файлов
+    // и inline-замечания. Переключение: 'ai_provider' => 'omp'.
+    // 'omp_bin' => 'omp', // или абсолютный путь: /usr/local/bin/omp
+    // 'workspace_dir' => '/var/lib/gitlab-mr-review/work',
+    // 'mirror_dir' => '/var/lib/gitlab-mr-review/mirrors', // опционально
+    // 'repo_url' => 'https://gitlab.example.com/team/shop.git', // один проект
+    // 'workspace_ttl' => 86400,
+    //
+    // Тонкая настройка провайдера omp (встроен в реестр):
+    // 'providers' => [
+    //     'omp' => [
+    //         'tools' => 'read,grep,glob,lsp',
+    //         'max_time' => '10m',
+    //         'max_cost' => 0.50, // USD, 0 — без лимита
+    //     ],
+    // ],
+    //
+    // Inline-замечания из машинного блока findings:
+    // 'inline_comments' => true,
+    // 'max_inline_comments' => 20,
+    //
+    // Очередь: вебхук отвечает сразу, ревью делает `--worker`.
+    // 'queue_dir' => '/var/lib/gitlab-mr-review/queue',
+    // 'worker_poll_interval' => 5,
+    // 'job_retries' => 2,
+
     'webhook_signing_token' => 'whsec_xxxxxxxxxxxxxxxxxxxx',
 
     // Дополнительно можно переопределить:

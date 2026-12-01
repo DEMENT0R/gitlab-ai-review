@@ -3,6 +3,22 @@
 Все заметные изменения проекта **AI-ревью merge request** (вебхук GitLab → PHP → LLM → комментарий в MR).
 Записи сгруппированы по датам коммитов (от новых к старым), внутри даты — в обратном хронологическом порядке.
 
+- **OMP-харнесс** (`omp_cli`): checkout MR через mirror-клон и `git worktree`, запуск
+  `omp -p --mode json` с read-only инструментами, `--system-prompt`, `--max-time`/`--max-cost`,
+  очистка checkout и TTL для брошенных каталогов. Новые ключи: `omp_bin`, `workspace_dir`,
+  `mirror_dir`, `repo_url`, `workspace_ttl`; провайдер `omp` в реестре.
+- **Inline-замечания**: машинный блок findings в ответе, проверка файла/строки по diff
+  и публикация через discussions API с обновлением по маркеру (`inline_comments`,
+  `max_inline_comments`).
+- **Очередь ревью**: `queue_dir`, `--worker`/`--worker-once`, атомарный claim, повторы
+  (`job_retries`), возврат зависших job'ов (`queue_stale`) и `.failed`.
+- `--omp-bin`, `--workspace`, `--mirrors`, `--queue` — переопределения на прогон.
+- `--check` проверяет `omp_bin`/`omp --version`, каталоги workspace/mirror/queue и docroot.
+- Скрипт можно подключать через `require` (dispatch не срабатывает вне прямого запуска) — для тестов.
+- Ответ модели теперь может содержать блок `findings`; сводный комментарий публикуется без него.
+- **README:** разделы про OMP-харнесс, очередь и inline-замечания; таблицы CLI и настроек.
+- **`config.example.php`:** закомментированный блок OMP/очереди.
+- Версия скрипта — `1.2.0`.
 ## 2026-11-05
 
 ### Добавлено
