@@ -83,6 +83,8 @@ OpenCode Go — подписка с OpenAI-совместимым API. Ключ 
 
 Вместо HTTP-вызова можно запускать локально установленный `omp` как агента: он получает checkout MR и read-only инструменты.
 
+Пошаговая инструкция для Ubuntu-сервера (пользователь, установка и авторизация OMP, проверяемый проект, очередь, systemd): [docs/omp-server.md](docs/omp-server.md).
+
 ```php
 'ai_provider' => 'omp',
 'omp_bin' => '/usr/local/bin/omp',
