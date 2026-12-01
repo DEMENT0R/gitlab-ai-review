@@ -58,6 +58,19 @@ $CONFIG = [
     'deepseek_max_tokens' => 4000,
     'deepseek_timeout' => 300,
 
+    // ===================== OMP harness и workspace =====================
+    // Драйвер 'omp_cli' запускает omp как агента: checkout MR + инструменты.
+    //   omp_bin       — имя из PATH или абсолютный путь.
+    //   workspace_dir — каталог для checkout'ов; пусто — драйвер недоступен.
+    //   mirror_dir    — кэш bare-клонов; пусто — <workspace_dir>/.mirrors.
+    //   repo_url      — явный git URL (один проект/тесты); пусто — GitLab API.
+    //   workspace_ttl — сколько секунд хранить брошенные checkout'ы (0 — вечно).
+    'omp_bin' => (string) (getenv('OMP_BIN') ?: 'omp'),
+    'workspace_dir' => (string) (getenv('OMP_WORKSPACE') ?: ''),
+    'mirror_dir' => (string) (getenv('OMP_MIRRORS') ?: ''),
+    'repo_url' => (string) (getenv('OMP_REPO_URL') ?: ''),
+    'workspace_ttl' => 86400,
+
     // GitLab: токен с правами api (project/group access token или PAT бота)
     'gitlab_url' => (string) (getenv('GITLAB_URL') ?: 'https://gitlab.example.com'),
     'gitlab_token' => (string) (getenv('GITLAB_TOKEN') ?: ''),
@@ -81,6 +94,18 @@ $CONFIG = [
     'log_file' => __DIR__ . '/gitlab-mr-review.log',
     'seen_file' => __DIR__ . '/gitlab-mr-review-seen.json',
     'seen_limit' => 500,
+
+    // Inline-замечания из машинного блока findings в ответе модели.
+    'inline_comments' => true,
+    'max_inline_comments' => 20,
+
+    // Очередь: пусто — ревью выполняется в запросе вебхука (как раньше).
+    // Задан каталог — вебхук только кладёт job, ревью делает --worker.
+    'queue_dir' => (string) (getenv('REVIEW_QUEUE_DIR') ?: ''),
+    'worker_poll_interval' => 5,
+    'worker_max_jobs' => 0,      // 0 — без ограничения
+    'job_retries' => 2,
+    'queue_stale' => 3600,       // сек; .processing старше — вернуть в очередь
 ];
 
 // Секреты лучше держать в отдельном файле (вне git):
@@ -470,6 +495,13 @@ function build_prompt(array $cfg, array $mr, array $diffs): array
 - Каждое замечание — с файлом (и строкой из diff, если видно) и конкретным предложением, что изменить.
 - Не пересказывай diff и не переписывай весь код: только то, что требует внимания.
 - Если в описании нет требований — скажи это в "Соответствие задаче" и оцени по общим критериям.
+- В самом конце ответа добавь машинный блок находок (он не попадёт в комментарий):
+  <!-- findings -->
+  [{"file":"путь/из/diff","line":42,"side":"new","severity":"bug","body":"что исправить"}]
+  <!-- /findings -->
+  Требования: валидный JSON-массив; file — путь ровно как в diff; line — номер строки
+  в новой версии (side="new") или старой (side="old"); severity — bug, security, style или test;
+  body — короткое замечание по-русски, без заголовков. Нет замечаний — [].
 TXT;
 
     $lines = [];
@@ -540,6 +572,267 @@ TXT;
     return [$system, implode("\n", $lines)];
 }
 
+// ============================ FINDINGS ============================
+
+/**
+ * Вырезать машинный блок findings из ответа модели.
+ *
+ * @return array{0:string, 1:list<array{file:string, line:int, side:string, severity:string, body:string}>}
+ */
+function extract_findings(string $review): array
+{
+    $findings = [];
+    $pattern = '~<!--\s*findings\s*-->(.*?)<!--\s*/findings\s*-->~s';
+
+    if (preg_match($pattern, $review, $match) === 1) {
+        $raw = trim((string) $match[1]);
+        $review = trim((string) preg_replace($pattern, '', $review));
+        $decoded = json_decode($raw, true);
+
+        foreach (is_array($decoded) ? $decoded : [] as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $file = ltrim(trim((string) ($item['file'] ?? '')), '/');
+            $line = (int) ($item['line'] ?? 0);
+            $body = trim((string) ($item['body'] ?? ''));
+            if ($file === '' || $line <= 0 || $body === '') {
+                continue;
+            }
+            $side = (string) ($item['side'] ?? 'new') === 'old' ? 'old' : 'new';
+            $severity = (string) ($item['severity'] ?? 'note');
+            if (!in_array($severity, ['bug', 'security', 'style', 'test'], true)) {
+                $severity = 'note';
+            }
+            $findings[] = [
+                'file' => $file,
+                'line' => $line,
+                'side' => $side,
+                'severity' => $severity,
+                'body' => mb_substr($body, 0, 4000),
+            ];
+        }
+    }
+
+    return [$review, $findings];
+}
+
+/**
+ * Строки diff, к которым можно привязать inline-замечание.
+ *
+ * @param array<mixed> $diffs
+ * @return array<string, array{new: array<int, bool>, old: array<int, bool>}>
+ */
+function diff_line_map(array $diffs): array
+{
+    $map = [];
+
+    foreach ($diffs as $diff) {
+        if (!is_array($diff)) {
+            continue;
+        }
+        $path = (string) ($diff['new_path'] ?? $diff['old_path'] ?? '');
+        if ($path === '') {
+            continue;
+        }
+        $map[$path] ??= ['new' => [], 'old' => []];
+        $newLine = 0;
+        $oldLine = 0;
+
+        foreach (preg_split('/\R/', (string) ($diff['diff'] ?? '')) ?: [] as $line) {
+            if (preg_match('/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/', $line, $m) === 1) {
+                $oldLine = (int) $m[1];
+                $newLine = (int) $m[2];
+                continue;
+            }
+            if ($line === '' || $line[0] === '\\' || ($newLine === 0 && $oldLine === 0)) {
+                continue;
+            }
+            $first = $line[0];
+            if ($first === '+') {
+                $map[$path]['new'][$newLine] = true;
+                $newLine++;
+            } elseif ($first === '-') {
+                $map[$path]['old'][$oldLine] = true;
+                $oldLine++;
+            } elseif ($first === ' ') {
+                $map[$path]['new'][$newLine] = true;
+                $map[$path]['old'][$oldLine] = true;
+                $newLine++;
+                $oldLine++;
+            }
+        }
+    }
+
+    return $map;
+}
+
+/**
+ * Маркер inline-замечаний, производный от note_marker.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function inline_marker(array $cfg): string
+{
+    $marker = (string) ($cfg['note_marker'] ?? '');
+    if ($marker === '') {
+        return '<!-- review-inline -->';
+    }
+    $inline = preg_replace('/-->/', '-inline -->', $marker, 1);
+
+    return is_string($inline) ? $inline : $marker;
+}
+
+/**
+ * Существующие inline-заметки бота: "path:line:side" => [discussionId, noteId].
+ *
+ * @param array<string, mixed> $cfg
+ * @return array<string, array{0:string, 1:int}>
+ */
+function inline_notes_index(array $cfg, int $projectId, int $iid, string $marker): array
+{
+    $index = [];
+    $path = sprintf('/projects/%d/merge_requests/%d/discussions', $projectId, $iid);
+    $page = 1;
+
+    do {
+        [$discussions, $headers] = gitlab_request($cfg, 'GET', $path, [
+            'per_page' => 100,
+            'page' => $page,
+        ]);
+        if (!is_array($discussions)) {
+            break;
+        }
+        foreach ($discussions as $discussion) {
+            if (!is_array($discussion)) {
+                continue;
+            }
+            $discussionId = (string) ($discussion['id'] ?? '');
+            foreach ((array) ($discussion['notes'] ?? []) as $note) {
+                if (!is_array($note) || !str_contains((string) ($note['body'] ?? ''), $marker)) {
+                    continue;
+                }
+                $position = is_array($note['position'] ?? null) ? $note['position'] : [];
+                $file = (string) ($position['new_path'] ?? $position['old_path'] ?? '');
+                $line = (int) ($position['new_line'] ?? $position['old_line'] ?? 0);
+                $side = isset($position['new_line']) ? 'new' : 'old';
+                if ($file !== '' && $line > 0 && $discussionId !== '') {
+                    $index[$file . ':' . $line . ':' . $side] = [$discussionId, (int) ($note['id'] ?? 0)];
+                }
+            }
+        }
+        $next = (int) ($headers['x-next-page'] ?? 0);
+        $page = $next > 0 ? $next : 0;
+    } while ($page > 0 && $page <= 20);
+
+    return $index;
+}
+
+/**
+ * Опубликовать findings как inline-замечания; существующие — обновить.
+ *
+ * @param array<string, mixed> $cfg
+ * @param array<string, mixed> $mr
+ * @param array<mixed> $diffs
+ * @param list<array{file:string, line:int, side:string, severity:string, body:string}> $findings
+ */
+function post_inline_findings(array $cfg, int $projectId, int $iid, array $mr, array $diffs, array $findings): void
+{
+    if (!(bool) ($cfg['inline_comments'] ?? true) || $findings === []) {
+        return;
+    }
+
+    $refs = is_array($mr['diff_refs'] ?? null) ? $mr['diff_refs'] : [];
+    $baseSha = (string) ($refs['base_sha'] ?? '');
+    $headSha = (string) ($refs['head_sha'] ?? ($mr['sha'] ?? ''));
+    $startSha = (string) ($refs['start_sha'] ?? $baseSha);
+    if ($baseSha === '' || $headSha === '') {
+        log_line($cfg, 'inline: пропуск — в MR нет diff_refs.base_sha/head_sha');
+
+        return;
+    }
+
+    $map = diff_line_map($diffs);
+    $marker = inline_marker($cfg);
+    $existing = inline_notes_index($cfg, $projectId, $iid, $marker);
+    $limit = max(0, (int) ($cfg['max_inline_comments'] ?? 20));
+    $posted = 0;
+    $updated = 0;
+    $skipped = 0;
+
+    $discussionsPath = sprintf('/projects/%d/merge_requests/%d/discussions', $projectId, $iid);
+
+    foreach ($findings as $finding) {
+        if ($limit > 0 && ($posted + $updated) >= $limit) {
+            break;
+        }
+        $file = $finding['file'];
+        $line = $finding['line'];
+        $side = $finding['side'];
+
+        if (!isset($map[$file]['new'][$line]) && !isset($map[$file]['old'][$line])) {
+            $skipped++;
+            continue;
+        }
+        if (!isset($map[$file][$side][$line])) {
+            $side = $side === 'new' ? 'old' : 'new';
+        }
+        if (!isset($map[$file][$side][$line])) {
+            $skipped++;
+            continue;
+        }
+
+        $body = sprintf('**[%s]** %s', $finding['severity'], $finding['body'])
+            . "\n\n" . $marker;
+        $key = $file . ':' . $line . ':' . $side;
+
+        try {
+            if (isset($existing[$key])) {
+                [$discussionId, $noteId] = $existing[$key];
+                gitlab_request($cfg, 'PUT', sprintf(
+                    '%s/%s/notes/%d',
+                    $discussionsPath,
+                    rawurlencode($discussionId),
+                    $noteId
+                ), [], ['body' => $body]);
+                $updated++;
+                continue;
+            }
+
+            $position = [
+                'base_sha' => $baseSha,
+                'head_sha' => $headSha,
+                'start_sha' => $startSha,
+                'position_type' => 'text',
+                'new_path' => $file,
+                'old_path' => $file,
+            ];
+            if ($side === 'new') {
+                $position['new_line'] = $line;
+            } else {
+                $position['old_line'] = $line;
+            }
+
+            gitlab_request($cfg, 'POST', $discussionsPath, [], [
+                'body' => $body,
+                'position' => $position,
+            ]);
+            $posted++;
+        } catch (Throwable $e) {
+            $skipped++;
+            log_line($cfg, sprintf('inline %s:%d: %s', $file, $line, $e->getMessage()));
+        }
+    }
+
+    log_line($cfg, sprintf(
+        'inline done: posted=%d updated=%d skipped=%d of %d',
+        $posted,
+        $updated,
+        $skipped,
+        count($findings)
+    ));
+}
+
 /**
  * Встроенные провайдеры. Пока настроен только DeepSeek: остальные
  * добавляются в config.php через 'providers', без изменения кода.
@@ -557,6 +850,17 @@ function default_providers(): array
             'model' => (string) (getenv('DEEPSEEK_MODEL') ?: 'deepseek-chat'),
             'max_tokens' => 4000,
             'timeout' => 300,
+        ],
+        'omp' => [
+            'driver' => 'omp_cli',
+            'label' => 'OMP',
+            'model' => '',               // пусто — модель omp по умолчанию
+            'timeout' => 600,
+            'tools' => 'read,grep,glob,lsp',
+            'max_time' => '10m',
+            'max_cost' => 0,             // USD; 0 — без ограничения
+            'extensions' => false,       // true — разрешить расширения из ~/.omp
+            'args' => [],                // доп. аргументы omp (массив строк)
         ],
     ];
 }
@@ -623,6 +927,7 @@ function llm_drivers(): array
 {
     return [
         'openai_compatible' => 'llm_openai_compatible',
+        'omp_cli' => 'llm_omp_cli',
     ];
 }
 
@@ -630,7 +935,7 @@ function llm_drivers(): array
  * Настройки выбранного провайдера с проверкой обязательных полей.
  *
  * @param array<string, mixed> $cfg
- * @return array{name:string, label:string, driver:string, api_key:string, base_url:string, model:string, max_tokens:int, timeout:int, temperature:float, require_api_key:bool, headers:array<string,string>}
+ * @return array<string, mixed>
  */
 function active_provider(array $cfg, ?string $name = null): array
 {
@@ -657,18 +962,20 @@ function active_provider(array $cfg, ?string $name = null): array
         ));
     }
 
+    // CLI-драйверу не нужны base_url/model/api_key: их задаёт сам omp.
+    $isCli = $driver === 'omp_cli';
     $baseUrl = trim((string) ($p['base_url'] ?? ''));
     $model = trim((string) ($p['model'] ?? ''));
-    if ($baseUrl === '') {
+    if (!$isCli && $baseUrl === '') {
         throw new RuntimeException(sprintf('У провайдера "%s" не задан base_url', $name));
     }
-    if ($model === '') {
+    if (!$isCli && $model === '') {
         throw new RuntimeException(sprintf('У провайдера "%s" не задан model', $name));
     }
 
     $apiKey = (string) ($p['api_key'] ?? '');
     $requireKey = (bool) ($p['require_api_key'] ?? true);
-    if ($apiKey === '' && $requireKey) {
+    if ($apiKey === '' && $requireKey && !$isCli) {
         throw new RuntimeException(sprintf('У провайдера "%s" не задан api_key', $name));
     }
 
@@ -682,19 +989,20 @@ function active_provider(array $cfg, ?string $name = null): array
         }
     }
 
-    return [
+    // array_merge сохраняет специфичные для драйвера ключи (tools, args, ...).
+    return array_merge($p, [
         'name' => $name,
         'label' => $label !== '' ? $label : $name,
         'driver' => $driver,
         'api_key' => $apiKey,
         'base_url' => rtrim($baseUrl, '/'),
-        'model' => $model,
+        'model' => $model !== '' ? $model : 'default',
         'max_tokens' => max(1, (int) ($p['max_tokens'] ?? 4000)),
         'timeout' => max(1, (int) ($p['timeout'] ?? 300)),
         'temperature' => (float) ($p['temperature'] ?? 0.2),
         'require_api_key' => $requireKey,
         'headers' => $headers,
-    ];
+    ]);
 }
 
 /**
@@ -718,7 +1026,7 @@ function provider_label(array $cfg, ?string $name = null): string
  *
  * @param array<string, mixed> $provider
  */
-function llm_openai_compatible(array $provider, string $system, string $user): string
+function llm_openai_compatible(array $provider, string $system, string $user, array $context = []): string
 {
     $url = (string) $provider['base_url'];
     if (!preg_match('#/chat/completions/?$#', $url)) {
@@ -787,19 +1095,651 @@ function llm_openai_compatible(array $provider, string $system, string $user): s
     return trim($content);
 }
 
+// ========================= OMP / GIT WORKSPACE =========================
+
+/**
+ * Абсолютный путь, существующий каталог (создаётся при необходимости).
+ */
+function ensure_dir(string $path): string
+{
+    $path = trim($path);
+    $absolute = str_starts_with($path, '/') || preg_match('#^[A-Za-z]:[\\\\/]#', $path) === 1;
+    if ($path === '' || !$absolute) {
+        throw new RuntimeException('нужен абсолютный путь к каталогу: ' . ($path !== '' ? $path : '(пусто)'));
+    }
+    if (!is_dir($path) && !@mkdir($path, 0770, true) && !is_dir($path)) {
+        throw new RuntimeException('не удалось создать каталог: ' . $path);
+    }
+
+    return realpath($path) ?: $path;
+}
+
+/**
+ * Рекурсивно удалить каталог, не переходя по симлинкам.
+ */
+function remove_tree(string $path): void
+{
+    if (!is_dir($path) || is_link($path)) {
+        @unlink($path);
+
+        return;
+    }
+    foreach (scandir($path) ?: [] as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $full = $path . DIRECTORY_SEPARATOR . $item;
+        if (is_dir($full) && !is_link($full)) {
+            remove_tree($full);
+        } else {
+            @unlink($full);
+        }
+    }
+    @rmdir($path);
+}
+
+/**
+ * Найти исполняемый файл по имени в PATH или по абсолютному пути.
+ */
+function resolve_executable(string $bin): ?string
+{
+    $bin = trim($bin);
+    if ($bin === '') {
+        return null;
+    }
+    $hasDir = str_contains($bin, '/') || str_contains($bin, '\\');
+    if ($hasDir) {
+        return is_file($bin) && is_executable($bin) ? (realpath($bin) ?: $bin) : null;
+    }
+
+    $suffixes = PHP_OS_FAMILY === 'Windows' ? ['.exe', '.cmd', '.bat', ''] : [''];
+    foreach (explode(PATH_SEPARATOR, (string) getenv('PATH')) as $dir) {
+        if ($dir === '') {
+            continue;
+        }
+        foreach ($suffixes as $suffix) {
+            $candidate = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . $bin . $suffix;
+            if (is_file($candidate) && is_executable($candidate)) {
+                return $candidate;
+            }
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Запуск процесса без shell: argv-массив, необязательные stdin/env/таймаут.
+ * stdin и stdout читаются конкурентно, чтобы большой промпт не давал deadlock.
+ *
+ * @param list<string> $argv
+ * @param array<string,string> $env
+ * @return array{0:int, 1:string, 2:string, 3:float} [код, stdout, stderr, секунды]
+ */
+function proc_run(array $argv, ?string $cwd = null, ?string $stdin = null, array $env = [], int $timeout = 0): array
+{
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ];
+    $started = microtime(true);
+    $process = @proc_open(
+        $argv,
+        $descriptors,
+        $pipes,
+        $cwd,
+        $env === [] ? null : array_merge(getenv(), $env)
+    );
+    if (!is_resource($process)) {
+        throw new RuntimeException('не удалось запустить: ' . implode(' ', $argv));
+    }
+
+    foreach ($pipes as $pipe) {
+        stream_set_blocking($pipe, false);
+    }
+
+    $stdout = '';
+    $stderr = '';
+    $offset = 0;
+    $writeOpen = $stdin !== null;
+    if (!$writeOpen) {
+        fclose($pipes[0]);
+    }
+    $timedOut = false;
+
+    while (true) {
+        $status = proc_get_status($process);
+        if (!$status['running']) {
+            break;
+        }
+        if ($timeout > 0 && (microtime(true) - $started) > $timeout) {
+            $timedOut = true;
+            proc_terminate($process, 9);
+            break;
+        }
+
+        $read = [];
+        if (is_resource($pipes[1])) {
+            $read[] = $pipes[1];
+        }
+        if (is_resource($pipes[2])) {
+            $read[] = $pipes[2];
+        }
+        $write = [];
+        if ($writeOpen && is_resource($pipes[0])) {
+            $write[] = $pipes[0];
+        }
+        $except = null;
+        if ($read !== [] || $write !== []) {
+            @stream_select($read, $write, $except, 0, 200000);
+        } else {
+            usleep(50000);
+        }
+
+        if ($writeOpen && is_resource($pipes[0]) && $write !== []) {
+            $chunk = substr($stdin, $offset, 65536);
+            if ($chunk === '') {
+                fclose($pipes[0]);
+                $writeOpen = false;
+            } else {
+                $written = @fwrite($pipes[0], $chunk);
+                if ($written === false || $written === 0) {
+                    fclose($pipes[0]);
+                    $writeOpen = false;
+                } else {
+                    $offset += $written;
+                }
+            }
+        }
+        if (is_resource($pipes[1]) && in_array($pipes[1], $read, true)) {
+            $chunk = @fread($pipes[1], 65536);
+            if (is_string($chunk)) {
+                $stdout .= $chunk;
+            }
+        }
+        if (is_resource($pipes[2]) && in_array($pipes[2], $read, true)) {
+            $chunk = @fread($pipes[2], 65536);
+            if (is_string($chunk)) {
+                $stderr .= $chunk;
+            }
+        }
+    }
+
+    // Дочитать хвост, который процесс успел записать перед выходом.
+    foreach ([1, 2] as $fd) {
+        if (is_resource($pipes[$fd])) {
+            stream_set_blocking($pipes[$fd], true);
+            $rest = @stream_get_contents($pipes[$fd]);
+            if (is_string($rest) && $rest !== '') {
+                if ($fd === 1) {
+                    $stdout .= $rest;
+                } else {
+                    $stderr .= $rest;
+                }
+            }
+            fclose($pipes[$fd]);
+        }
+    }
+    if (is_resource($pipes[0])) {
+        fclose($pipes[0]);
+    }
+
+    $status = proc_get_status($process);
+    $code = $timedOut ? -1 : (int) ($status['exitcode'] ?? -1);
+    $closed = proc_close($process);
+    if ($code < 0 && $closed >= 0) {
+        $code = $closed;
+    }
+    if ($timedOut) {
+        $stderr .= "\nтаймаут процесса: " . $timeout . ' с';
+    }
+
+    return [$code, $stdout, $stderr, microtime(true) - $started];
+}
+
+/**
+ * Git в неинтерактивном режиме. Токен передаётся через env, а не в URL:
+ * он не попадает в ps, argv и .git/config.
+ *
+ * @param list<string> $args
+ * @param array<string, mixed> $cfg
+ * @return array{0:int, 1:string, 2:string, 3:float}
+ */
+function git_run(array $cfg, array $args, ?string $cwd = null, int $timeout = 300): array
+{
+    $env = ['GIT_TERMINAL_PROMPT' => '0'];
+    $token = trim((string) ($cfg['gitlab_token'] ?? ''));
+    if ($token !== '') {
+        $env['GIT_CONFIG_COUNT'] = '1';
+        $env['GIT_CONFIG_KEY_0'] = 'http.extraHeader';
+        $env['GIT_CONFIG_VALUE_0'] = 'Authorization: Basic ' . base64_encode('oauth2:' . $token);
+    }
+
+    $result = proc_run(array_merge(['git'], $args), $cwd, null, $env, $timeout);
+    if ($result[0] !== 0) {
+        $detail = trim($result[2] !== '' ? $result[2] : $result[1]);
+
+        throw new RuntimeException(sprintf(
+            'git %s: код %d: %s',
+            implode(' ', array_slice($args, 0, 4)),
+            $result[0],
+            mb_substr($detail, 0, 500)
+        ));
+    }
+
+    return $result;
+}
+
+/**
+ * Git URL проверяемого проекта: явный repo_url или GitLab API.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function repo_url(array $cfg, int $projectId): string
+{
+    $override = trim((string) ($cfg['repo_url'] ?? ''));
+    if ($override !== '') {
+        return $override;
+    }
+
+    $project = gitlab_get($cfg, '/projects/' . $projectId);
+    $url = trim((string) ($project['http_url_to_repo'] ?? ''));
+    if ($url !== '') {
+        return $url;
+    }
+    $path = trim((string) ($project['path_with_namespace'] ?? ''));
+    if ($path === '') {
+        throw new RuntimeException('не удалось определить git URL проекта ' . $projectId);
+    }
+
+    return rtrim((string) $cfg['gitlab_url'], '/') . '/' . $path . '.git';
+}
+
+/**
+ * Каталог bare-клонов: mirror_dir или <workspace_dir>/.mirrors.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function mirror_root(array $cfg): string
+{
+    $root = ensure_dir((string) ($cfg['workspace_dir'] ?? ''));
+    $mirror = trim((string) ($cfg['mirror_dir'] ?? ''));
+
+    return $mirror !== '' ? ensure_dir($mirror) : ensure_dir($root . '/.mirrors');
+}
+
+/**
+ * Удалить checkout и его запись в mirror.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function git_remove_worktree(array $cfg, string $mirror, string $worktree): void
+{
+    try {
+        git_run($cfg, ['--git-dir', $mirror, 'worktree', 'remove', '--force', $worktree], null, 60);
+    } catch (Throwable $e) {
+        // checkout мог быть уже удалён или создать его не успели
+    }
+    if (is_dir($worktree)) {
+        remove_tree($worktree);
+    }
+    try {
+        git_run($cfg, ['--git-dir', $mirror, 'worktree', 'prune'], null, 60);
+    } catch (Throwable $e) {
+        // prune не критичен
+    }
+}
+
+/**
+ * Удалить checkout'ы, брошенные дольше workspace_ttl секунд.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function sweep_workspaces(array $cfg, string $root): void
+{
+    $ttl = (int) ($cfg['workspace_ttl'] ?? 0);
+    if ($ttl <= 0) {
+        return;
+    }
+    $cutoff = time() - $ttl;
+    foreach (glob($root . '/*/mr-*', GLOB_ONLYDIR) ?: [] as $dir) {
+        $mtime = @filemtime($dir);
+        if ($mtime !== false && $mtime < $cutoff) {
+            log_line($cfg, 'workspace: удаляю просроченный ' . $dir);
+            remove_tree($dir);
+        }
+    }
+}
+
+/**
+ * Подготовить checkout MR: mirror-клон, fetch, worktree на нужный SHA.
+ * Все операции с mirror сериализованы flock-ом; сам checkout живёт вне lock.
+ *
+ * @param array<string, mixed> $cfg
+ * @param array<string, mixed> $mr
+ * @return array{0:string, 1:string} [worktree, mirror]
+ */
+function prepare_workspace(array $cfg, int $projectId, int $iid, array $mr): array
+{
+    $root = ensure_dir((string) ($cfg['workspace_dir'] ?? ''));
+    $mirrorRoot = mirror_root($cfg);
+    $mirror = $mirrorRoot . '/' . $projectId . '.git';
+    $url = repo_url($cfg, $projectId);
+    $lockPath = $mirror . '.lock';
+
+    $lock = @fopen($lockPath, 'c');
+    if ($lock === false) {
+        throw new RuntimeException('не удалось открыть lock: ' . $lockPath);
+    }
+
+    $worktree = '';
+    try {
+        if (!flock($lock, LOCK_EX)) {
+            throw new RuntimeException('не удалось взять lock: ' . $lockPath);
+        }
+
+        if (!is_dir($mirror)) {
+            git_run($cfg, ['clone', '--mirror', $url, $mirror], $mirrorRoot, 900);
+        } else {
+            try {
+                git_run($cfg, ['--git-dir', $mirror, 'remote', 'update', '--prune'], null, 900);
+            } catch (RuntimeException $e) {
+                log_line($cfg, 'git mirror update: ' . $e->getMessage());
+            }
+        }
+
+        // MR-ref есть в целевом проекте; при форке нужный SHA всё равно лежит здесь.
+        $mrRef = 'refs/merge-requests/' . $iid . '/head';
+        try {
+            git_run($cfg, ['--git-dir', $mirror, 'fetch', '--prune', 'origin', '+' . $mrRef . ':' . $mrRef], null, 300);
+        } catch (RuntimeException $e) {
+            log_line($cfg, 'git fetch ' . $mrRef . ': ' . $e->getMessage());
+        }
+
+        $sha = trim((string) ($mr['sha'] ?? ''));
+        if ($sha === '') {
+            $sha = trim((string) ($mr['diff_refs']['head_sha'] ?? ''));
+        }
+        $targets = [];
+        if ($sha !== '') {
+            $targets[] = $sha;
+        }
+        $targets[] = $mrRef;
+        $sourceBranch = trim((string) ($mr['source_branch'] ?? ''));
+        if ($sha === '' && $sourceBranch !== '') {
+            $targets[] = 'refs/heads/' . $sourceBranch;
+        }
+
+        sweep_workspaces($cfg, $root);
+        $slug = $sha !== '' ? substr($sha, 0, 8) : 'mr' . $iid;
+        $worktree = $root . '/' . $projectId . '/mr-' . $iid . '-' . $slug . '-' . bin2hex(random_bytes(4));
+        ensure_dir(dirname($worktree));
+
+        $lastError = '';
+        foreach ($targets as $ref) {
+            try {
+                git_run($cfg, ['--git-dir', $mirror, 'worktree', 'add', '--detach', $worktree, $ref], null, 300);
+                $lastError = '';
+                break;
+            } catch (RuntimeException $e) {
+                $lastError = $e->getMessage();
+                if (is_dir($worktree)) {
+                    remove_tree($worktree);
+                }
+            }
+        }
+
+        if ($lastError !== '') {
+            throw new RuntimeException('не удалось создать checkout: ' . $lastError);
+        }
+    } finally {
+        if (is_resource($lock)) {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    return [$worktree, $mirror];
+}
+
+/**
+ * @param array<string, mixed> $provider
+ * @return list<string>
+ */
+function omp_build_argv(array $provider, string $bin, string $workdir, string $systemFile): array
+{
+    $argv = [
+        $bin,
+        '-p',
+        '--mode', 'json',
+        '--cwd', $workdir,
+        '--no-session',
+        '--system-prompt', $systemFile,
+        '--approval-mode', 'yolo',
+    ];
+
+    $tools = $provider['tools'] ?? '';
+    if (is_array($tools)) {
+        $tools = implode(',', array_map('strval', $tools));
+    }
+    $tools = trim((string) $tools);
+    if ($tools !== '') {
+        $argv[] = '--tools';
+        $argv[] = $tools;
+    }
+
+    $maxTime = trim((string) ($provider['max_time'] ?? ''));
+    if ($maxTime !== '') {
+        $argv[] = '--max-time';
+        $argv[] = $maxTime;
+    }
+
+    $maxCost = (float) ($provider['max_cost'] ?? 0);
+    if ($maxCost > 0) {
+        $argv[] = '--max-cost';
+        $argv[] = (string) $maxCost;
+    }
+
+    if (!(bool) ($provider['extensions'] ?? false)) {
+        $argv[] = '--no-extensions';
+    }
+
+    foreach ((array) ($provider['args'] ?? []) as $arg) {
+        if (is_scalar($arg) && trim((string) $arg) !== '') {
+            $argv[] = (string) $arg;
+        }
+    }
+
+    return $argv;
+}
+
+/**
+ * Текст ассистентского сообщения OMP: content — строка или блоки.
+ *
+ * @param array<string, mixed> $message
+ */
+function omp_message_text(array $message): string
+{
+    $content = $message['content'] ?? '';
+    if (is_string($content)) {
+        return trim($content);
+    }
+    if (!is_array($content)) {
+        return '';
+    }
+    $parts = [];
+    foreach ($content as $block) {
+        if (is_string($block)) {
+            $parts[] = $block;
+        } elseif (is_array($block) && ($block['type'] ?? '') === 'text' && is_string($block['text'] ?? null)) {
+            $parts[] = $block['text'];
+        }
+    }
+
+    return trim(implode("\n", $parts));
+}
+
+/**
+ * Разобрать NDJSON из `omp -p --mode json`: последний ответ ассистента + usage.
+ *
+ * @return array{0:string, 1:array<string, mixed>}
+ */
+function omp_parse_output(string $stdout): array
+{
+    $text = '';
+    $meta = [];
+    $deltas = [];
+
+    foreach (preg_split('/\R/', $stdout) ?: [] as $line) {
+        $line = trim($line);
+        if ($line === '' || $line[0] !== '{') {
+            continue;
+        }
+        $event = json_decode($line, true);
+        if (!is_array($event)) {
+            continue;
+        }
+        $type = (string) ($event['type'] ?? '');
+
+        if ($type === 'message_update') {
+            $kind = (string) ($event['assistantMessageEvent']['type'] ?? '');
+            $delta = $event['assistantMessageEvent']['delta'] ?? null;
+            if ($kind === 'text_delta' && is_string($delta)) {
+                $id = (string) ($event['messageId'] ?? '');
+                $deltas[$id] = ($deltas[$id] ?? '') . $delta;
+            }
+            if (is_array($event['message']['usage'] ?? null)) {
+                $meta['usage'] = $event['message']['usage'];
+            }
+        } elseif ($type === 'message_end' && is_array($event['message'] ?? null)) {
+            $message = $event['message'];
+            if (($message['role'] ?? '') === 'assistant') {
+                $text = omp_message_text($message);
+                if (is_array($message['usage'] ?? null)) {
+                    $meta['usage'] = $message['usage'];
+                }
+            }
+        } elseif ($type === 'agent_end' && is_array($event['messages'] ?? null) && $text === '') {
+            $last = end($event['messages']);
+            if (is_array($last) && ($last['role'] ?? '') === 'assistant') {
+                $text = omp_message_text($last);
+            }
+        }
+    }
+
+    if (trim($text) === '' && $deltas !== []) {
+        $text = (string) end($deltas);
+    }
+
+    return [trim($text), $meta];
+}
+
+/**
+ * @param array<string, mixed> $meta
+ */
+function omp_usage_brief(array $meta): string
+{
+    $usage = $meta['usage'] ?? null;
+    if (!is_array($usage)) {
+        return '';
+    }
+    $parts = [];
+    foreach (['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens', 'cost', 'total_cost_usd'] as $key) {
+        if (isset($usage[$key]) && is_numeric($usage[$key])) {
+            $parts[] = $key . '=' . $usage[$key];
+        }
+    }
+
+    return $parts === [] ? '' : ' usage[' . implode(', ', $parts) . ']';
+}
+
+/**
+ * Драйвер OMP: checkout MR, запуск `omp -p --mode json` с read-only инструментами.
+ *
+ * @param array<string, mixed> $provider
+ * @param array<string, mixed> $context
+ */
+function llm_omp_cli(array $provider, string $system, string $user, array $context = []): string
+{
+    $cfg = is_array($context['cfg'] ?? null) ? $context['cfg'] : [];
+    $projectId = (int) ($context['project_id'] ?? 0);
+    $iid = (int) ($context['iid'] ?? 0);
+    $mr = is_array($context['mr'] ?? null) ? $context['mr'] : [];
+    if ($projectId <= 0 || $iid <= 0 || $mr === []) {
+        throw new RuntimeException('driver omp_cli: нет project_id/iid/mr в контексте');
+    }
+
+    $bin = resolve_executable((string) ($cfg['omp_bin'] ?? 'omp'));
+    if ($bin === null) {
+        throw new RuntimeException('omp не найден: ' . (string) ($cfg['omp_bin'] ?? '(пусто)'));
+    }
+
+    [$worktree, $mirror] = prepare_workspace($cfg, $projectId, $iid, $mr);
+    $systemFile = dirname($worktree) . '/.omp-system-' . basename($worktree) . '.md';
+    if (@file_put_contents($systemFile, $system) === false) {
+        git_remove_worktree($cfg, $mirror, $worktree);
+
+        throw new RuntimeException('не удалось записать system prompt: ' . $systemFile);
+    }
+
+    try {
+        $argv = omp_build_argv($provider, $bin, $worktree, $systemFile);
+        $timeout = max(60, (int) ($provider['timeout'] ?? 600)) + 120;
+        $sha = (string) ($mr['sha'] ?? '');
+
+        log_line($cfg, sprintf(
+            'omp start project=%d mr=!%d sha=%s cwd=%s model=%s',
+            $projectId,
+            $iid,
+            $sha !== '' ? substr($sha, 0, 8) : '?',
+            $worktree,
+            (string) ($provider['model'] ?? 'default')
+        ));
+
+        [$code, $stdout, $stderr, $seconds] = proc_run($argv, $worktree, $user, [], $timeout);
+        [$text, $meta] = omp_parse_output($stdout);
+
+        log_line($cfg, sprintf(
+            'omp done code=%d %.1fs%s',
+            $code,
+            $seconds,
+            omp_usage_brief($meta)
+        ));
+
+        if ($code !== 0) {
+            $detail = trim($stderr) !== '' ? $stderr : $stdout;
+
+            throw new RuntimeException(sprintf(
+                'OMP вышел с кодом %d: %s',
+                $code,
+                mb_substr(trim($detail), 0, 800)
+            ));
+        }
+        if ($text === '') {
+            throw new RuntimeException('OMP вернул пустой ответ');
+        }
+
+        return $text;
+    } finally {
+        @unlink($systemFile);
+        git_remove_worktree($cfg, $mirror, $worktree);
+    }
+}
+
 /**
  * Отправить промпт выбранному провайдеру.
  * $providerName переопределяет 'ai_provider' на один вызов (CLI --provider).
  *
  * @param array<string, mixed> $cfg
  */
-function ask_llm(array $cfg, string $system, string $user, ?string $providerName = null): string
+function ask_llm(array $cfg, string $system, string $user, ?string $providerName = null, array $context = []): string
 {
     $provider = active_provider($cfg, $providerName);
     $drivers = llm_drivers();
     $driver = $drivers[$provider['driver']];
 
-    return $driver($provider, $system, $user);
+    return $driver($provider, $system, $user, $context);
 }
 
 /**
@@ -909,10 +1849,26 @@ function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?stri
         mb_strlen($user)
     ));
 
-    $review = ask_llm($cfg, $system, $user, $provider['name']);
+    $review = ask_llm($cfg, $system, $user, $provider['name'], [
+        'cfg' => $cfg,
+        'project_id' => $projectId,
+        'iid' => $iid,
+        'mr' => $mr,
+        'diffs' => $diffs,
+    ]);
+
+    [$review, $findings] = extract_findings($review);
 
     if ((bool) $cfg['post_note']) {
         upsert_note($cfg, $projectId, $iid, render_note($cfg, $mr, $review, $trigger, $provider));
+        if ($findings !== []) {
+            try {
+                post_inline_findings($cfg, $projectId, $iid, $mr, $diffs, $findings);
+            } catch (Throwable $e) {
+                // Сводный комментарий уже опубликован; inline-ошибка не отменяет ревью.
+                log_line($cfg, 'inline ERROR: ' . $e->getMessage());
+            }
+        }
     }
 
     return 'ok: ' . mb_strlen($review) . ' символов ревью';
@@ -1067,13 +2023,29 @@ function providers_report(array $cfg): string
         if (!is_array($provider)) {
             continue;
         }
+        $driver = (string) ($provider['driver'] ?? 'openai_compatible');
+        $model = (string) ($provider['model'] ?? '');
+        $model = $model !== '' ? $model : '(default)';
+        if ($driver === 'omp_cli') {
+            $tools = $provider['tools'] ?? '';
+            $lines[] = sprintf(
+                '%s %-12s driver=%-17s model=%-22s cmd=%-38s tools=%s',
+                (string) $name === $active ? '*' : ' ',
+                (string) $name,
+                $driver,
+                $model,
+                (string) ($cfg['omp_bin'] ?? 'omp'),
+                is_array($tools) ? implode(',', array_map('strval', $tools)) : (string) $tools
+            );
+            continue;
+        }
         $key = (string) ($provider['api_key'] ?? '');
         $lines[] = sprintf(
             '%s %-12s driver=%-17s model=%-22s base_url=%-38s key=%s',
             (string) $name === $active ? '*' : ' ',
             (string) $name,
-            (string) ($provider['driver'] ?? 'openai_compatible'),
-            (string) ($provider['model'] ?? '?'),
+            $driver,
+            $model,
             (string) ($provider['base_url'] ?? '?'),
             $key === '' ? 'нет' : 'задан'
         );
