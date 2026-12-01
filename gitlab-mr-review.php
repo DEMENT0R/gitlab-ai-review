@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+const APP_VERSION = '1.2.0';
+
 /**
  * GitLab MR -> LLM review (по умолчанию DeepSeek).
  *
@@ -113,9 +115,16 @@ $CONFIG = [
 $configFile = __DIR__ . '/config.php';
 if (is_file($configFile)) {
     $override = require $configFile;
-    if (is_array($override)) {
-        $CONFIG = array_merge($CONFIG, $override);
+    if (!is_array($override)) {
+        $message = 'config.php должен возвращать массив настроек';
+        log_line($CONFIG, 'FATAL ' . $message);
+        if (PHP_SAPI === 'cli') {
+            fwrite(STDERR, 'Ошибка: ' . $message . "\n");
+            exit(2);
+        }
+        respond(500, 'config error');
     }
+    $CONFIG = array_merge($CONFIG, $override);
 }
 
 $CONFIG['ai_provider'] = trim((string) $CONFIG['ai_provider']) ?: 'deepseek';
@@ -284,6 +293,7 @@ function http_request(string $method, string $url, array $headers = [], ?string 
         CURLOPT_TIMEOUT => $timeout,
         CURLOPT_HTTPHEADER => $headers,
         CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_ENCODING => '',
     ];
     if ($body !== null) {
         $opts[CURLOPT_POSTFIELDS] = $body;
@@ -566,7 +576,9 @@ TXT;
         $lines[] = sprintf('_Diff обрезан: показаны %d из %d файлов (лимит %d символов)._', $shown, count($diffs), $budget);
     }
     if ($shown === 0) {
-        $lines[] = '(изменений нет)';
+        $lines[] = $diffs === []
+            ? '(изменений нет)'
+            : '(текстовый diff не получен: только бинарные файлы или пустые патчи)';
     }
 
     return [$system, implode("\n", $lines)];
@@ -678,7 +690,7 @@ function inline_marker(array $cfg): string
     if ($marker === '') {
         return '<!-- review-inline -->';
     }
-    $inline = preg_replace('/-->/', '-inline -->', $marker, 1);
+    $inline = preg_replace('/\s*-->/', '-inline -->', $marker, 1);
 
     return is_string($inline) ? $inline : $marker;
 }
@@ -984,9 +996,21 @@ function active_provider(array $cfg, ?string $name = null): array
     // Дополнительные HTTP-заголовки провайдера (например, x-opencode-session).
     $headers = [];
     foreach ((array) ($p['headers'] ?? []) as $headerName => $headerValue) {
-        if (is_string($headerName) && $headerName !== '' && is_scalar($headerValue)) {
-            $headers[$headerName] = (string) $headerValue;
+        if (!is_string($headerName) || !preg_match('/^[A-Za-z0-9-]+$/', $headerName)) {
+            throw new RuntimeException(sprintf(
+                'У провайдера "%s" некорректное имя HTTP-заголовка: %s',
+                $name,
+                is_scalar($headerName) ? (string) $headerName : gettype($headerName)
+            ));
         }
+        if (!is_scalar($headerValue)) {
+            throw new RuntimeException(sprintf(
+                'У провайдера "%s" заголовок "%s" должен быть строкой',
+                $name,
+                $headerName
+            ));
+        }
+        $headers[$headerName] = str_replace(["\r", "\n"], '', (string) $headerValue);
     }
 
     // array_merge сохраняет специфичные для драйвера ключи (tools, args, ...).
@@ -1115,6 +1139,22 @@ function ensure_dir(string $path): string
 }
 
 /**
+ * Лежит ли путь внутри каталога (для предупреждения о docroot).
+ */
+function path_inside(string $path, string $root): bool
+{
+    $normalize = static function (string $value): string {
+        $value = rtrim(str_replace('\\', '/', $value), '/');
+
+        return PHP_OS_FAMILY === 'Windows' ? strtolower($value) : $value;
+    };
+    $path = $normalize($path);
+    $root = $normalize($root);
+
+    return $path === $root || str_starts_with($path . '/', $root . '/');
+}
+
+/**
  * Рекурсивно удалить каталог, не переходя по симлинкам.
  */
 function remove_tree(string $path): void
@@ -1124,7 +1164,13 @@ function remove_tree(string $path): void
 
         return;
     }
-    foreach (scandir($path) ?: [] as $item) {
+    $items = @scandir($path);
+    if ($items === false) {
+        @rmdir($path);
+
+        return;
+    }
+    foreach ($items as $item) {
         if ($item === '.' || $item === '..') {
             continue;
         }
@@ -1170,7 +1216,7 @@ function resolve_executable(string $bin): ?string
 
 /**
  * Запуск процесса без shell: argv-массив, необязательные stdin/env/таймаут.
- * stdin и stdout читаются конкурентно, чтобы большой промпт не давал deadlock.
+ * stdin пишется до чтения, stdout/stderr идут в файлы — без pipe-deadlock.
  *
  * @param list<string> $argv
  * @param array<string,string> $env
@@ -1178,10 +1224,18 @@ function resolve_executable(string $bin): ?string
  */
 function proc_run(array $argv, ?string $cwd = null, ?string $stdin = null, array $env = [], int $timeout = 0): array
 {
+    // stdout/stderr — в файлы: stream_select с pipe на Windows игнорирует
+    // таймаут и блокируется до EOF, а неблокирующий pipe не работает.
+    $outFile = tempnam(sys_get_temp_dir(), 'gmr-out-');
+    $errFile = tempnam(sys_get_temp_dir(), 'gmr-err-');
+    if ($outFile === false || $errFile === false) {
+        throw new RuntimeException('не удалось создать временные файлы для процесса');
+    }
+
     $descriptors = [
         0 => ['pipe', 'r'],
-        1 => ['pipe', 'w'],
-        2 => ['pipe', 'w'],
+        1 => ['file', $outFile, 'w'],
+        2 => ['file', $errFile, 'w'],
     ];
     $started = microtime(true);
     $process = @proc_open(
@@ -1192,25 +1246,36 @@ function proc_run(array $argv, ?string $cwd = null, ?string $stdin = null, array
         $env === [] ? null : array_merge(getenv(), $env)
     );
     if (!is_resource($process)) {
+        @unlink($outFile);
+        @unlink($errFile);
+
         throw new RuntimeException('не удалось запустить: ' . implode(' ', $argv));
     }
 
-    foreach ($pipes as $pipe) {
-        stream_set_blocking($pipe, false);
+    // Промпт пишем целиком до чтения вывода: omp читает stdin до первого
+    // ответа, а неблокирующий режим pipe на Windows не работает.
+    if ($stdin !== null && is_resource($pipes[0])) {
+        $offset = 0;
+        $length = strlen($stdin);
+        while ($offset < $length) {
+            $written = @fwrite($pipes[0], substr($stdin, $offset, 65536));
+            if ($written === false || $written === 0) {
+                break;
+            }
+            $offset += $written;
+        }
     }
-
-    $stdout = '';
-    $stderr = '';
-    $offset = 0;
-    $writeOpen = $stdin !== null;
-    if (!$writeOpen) {
+    if (is_resource($pipes[0])) {
         fclose($pipes[0]);
     }
+
+    $exitCode = -1;
     $timedOut = false;
 
     while (true) {
         $status = proc_get_status($process);
         if (!$status['running']) {
+            $exitCode = (int) ($status['exitcode'] ?? -1);
             break;
         }
         if ($timeout > 0 && (microtime(true) - $started) > $timeout) {
@@ -1218,81 +1283,24 @@ function proc_run(array $argv, ?string $cwd = null, ?string $stdin = null, array
             proc_terminate($process, 9);
             break;
         }
-
-        $read = [];
-        if (is_resource($pipes[1])) {
-            $read[] = $pipes[1];
-        }
-        if (is_resource($pipes[2])) {
-            $read[] = $pipes[2];
-        }
-        $write = [];
-        if ($writeOpen && is_resource($pipes[0])) {
-            $write[] = $pipes[0];
-        }
-        $except = null;
-        if ($read !== [] || $write !== []) {
-            @stream_select($read, $write, $except, 0, 200000);
-        } else {
-            usleep(50000);
-        }
-
-        if ($writeOpen && is_resource($pipes[0]) && $write !== []) {
-            $chunk = substr($stdin, $offset, 65536);
-            if ($chunk === '') {
-                fclose($pipes[0]);
-                $writeOpen = false;
-            } else {
-                $written = @fwrite($pipes[0], $chunk);
-                if ($written === false || $written === 0) {
-                    fclose($pipes[0]);
-                    $writeOpen = false;
-                } else {
-                    $offset += $written;
-                }
-            }
-        }
-        if (is_resource($pipes[1]) && in_array($pipes[1], $read, true)) {
-            $chunk = @fread($pipes[1], 65536);
-            if (is_string($chunk)) {
-                $stdout .= $chunk;
-            }
-        }
-        if (is_resource($pipes[2]) && in_array($pipes[2], $read, true)) {
-            $chunk = @fread($pipes[2], 65536);
-            if (is_string($chunk)) {
-                $stderr .= $chunk;
-            }
-        }
+        usleep(10000);
     }
 
-    // Дочитать хвост, который процесс успел записать перед выходом.
-    foreach ([1, 2] as $fd) {
-        if (is_resource($pipes[$fd])) {
-            stream_set_blocking($pipes[$fd], true);
-            $rest = @stream_get_contents($pipes[$fd]);
-            if (is_string($rest) && $rest !== '') {
-                if ($fd === 1) {
-                    $stdout .= $rest;
-                } else {
-                    $stderr .= $rest;
-                }
-            }
-            fclose($pipes[$fd]);
-        }
-    }
-    if (is_resource($pipes[0])) {
-        fclose($pipes[0]);
-    }
-
-    $status = proc_get_status($process);
-    $code = $timedOut ? -1 : (int) ($status['exitcode'] ?? -1);
     $closed = proc_close($process);
-    if ($code < 0 && $closed >= 0) {
-        $code = $closed;
+    if (!$timedOut && $exitCode < 0 && $closed >= 0) {
+        $exitCode = $closed;
     }
+
+    $stdout = (string) @file_get_contents($outFile);
+    $stderr = (string) @file_get_contents($errFile);
+    @unlink($outFile);
+    @unlink($errFile);
+
     if ($timedOut) {
+        $code = -1;
         $stderr .= "\nтаймаут процесса: " . $timeout . ' с';
+    } else {
+        $code = $exitCode;
     }
 
     return [$code, $stdout, $stderr, microtime(true) - $started];
@@ -1773,22 +1781,30 @@ function upsert_note(array $cfg, int $projectId, int $iid, string $body): void
 {
     $path = sprintf('/projects/%d/merge_requests/%d/notes', $projectId, $iid);
 
-    $notes = gitlab_get($cfg, $path, [
-        'sort' => 'desc',
-        'order_by' => 'updated_at',
-        'per_page' => 100,
-    ]);
-
     $existingId = 0;
-    foreach ($notes as $note) {
-        if (!is_array($note) || !empty($note['system'])) {
-            continue;
-        }
-        if (str_contains((string) ($note['body'] ?? ''), (string) $cfg['note_marker'])) {
-            $existingId = (int) ($note['id'] ?? 0);
+    $page = 1;
+    do {
+        [$notes, $headers] = gitlab_request($cfg, 'GET', $path, [
+            'sort' => 'desc',
+            'order_by' => 'updated_at',
+            'per_page' => 100,
+            'page' => $page,
+        ]);
+        if (!is_array($notes)) {
             break;
         }
-    }
+        foreach ($notes as $note) {
+            if (!is_array($note) || !empty($note['system'])) {
+                continue;
+            }
+            if (str_contains((string) ($note['body'] ?? ''), (string) $cfg['note_marker'])) {
+                $existingId = (int) ($note['id'] ?? 0);
+                break 2;
+            }
+        }
+        $next = (int) ($headers['x-next-page'] ?? 0);
+        $page = $next > 0 ? $next : 0;
+    } while ($page > 0 && $page <= 20);
 
     if ($existingId > 0) {
         gitlab_request($cfg, 'PUT', $path . '/' . $existingId, [], ['body' => $body]);
@@ -1804,8 +1820,10 @@ function upsert_note(array $cfg, int $projectId, int $iid, string $body): void
 /**
  * Полное ревью: забрать MR и diff из GitLab, спросить модель, опубликовать комментарий.
  * $providerName переопределяет 'ai_provider' на один прогон.
+ *
+ * @return array{status:string, review:string}
  */
-function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?string $providerName = null): string
+function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?string $providerName = null): array
 {
     $provider = active_provider($cfg, $providerName);
 
@@ -1816,10 +1834,10 @@ function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?stri
 
     $state = (string) ($mr['state'] ?? '');
     if ($state !== 'opened') {
-        return 'пропуск: state=' . $state;
+        return ['status' => 'пропуск: state=' . $state, 'review' => ''];
     }
     if (is_draft($mr)) {
-        return 'пропуск: черновик';
+        return ['status' => 'пропуск: черновик', 'review' => ''];
     }
 
     $task = trim((string) ($mr['description'] ?? ''));
@@ -1834,7 +1852,7 @@ function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?stri
             ]));
         }
 
-        return 'пропуск: пустое описание';
+        return ['status' => 'пропуск: пустое описание', 'review' => ''];
     }
 
     $diffs = fetch_diffs($cfg, $projectId, $iid);
@@ -1871,7 +1889,235 @@ function review_now(array $cfg, int $projectId, int $iid, string $trigger, ?stri
         }
     }
 
-    return 'ok: ' . mb_strlen($review) . ' символов ревью';
+    return [
+        'status' => sprintf('ok: %d символов ревью, %d замечаний', mb_strlen($review), count($findings)),
+        'review' => $review,
+    ];
+}
+
+// ================================= QUEUE =================================
+
+/**
+ * @param array<string, mixed> $cfg
+ */
+function queue_ready(array $cfg): bool
+{
+    return trim((string) ($cfg['queue_dir'] ?? '')) !== '';
+}
+
+/**
+ * @param array<string, mixed> $cfg
+ */
+function queue_root(array $cfg): string
+{
+    $dir = trim((string) ($cfg['queue_dir'] ?? ''));
+    if ($dir === '') {
+        throw new RuntimeException('queue_dir не задан');
+    }
+
+    return ensure_dir($dir);
+}
+
+/**
+ * Положить job в очередь. Повторный пуш того же коммита не дублируется.
+ *
+ * @param array<string, mixed> $cfg
+ */
+function queue_enqueue(array $cfg, int $projectId, int $iid, string $trigger, string $sha): bool
+{
+    $root = queue_root($cfg);
+    $sha = trim($sha);
+    $key = sprintf('p%d-mr%d-%s', $projectId, $iid, substr($sha !== '' ? $sha : 'unknown', 0, 12));
+    $path = $root . '/' . $key . '.json';
+
+    $lock = @fopen($root . '/.queue.lock', 'c');
+    if ($lock === false) {
+        throw new RuntimeException('не удалось открыть lock очереди: ' . $root . '/.queue.lock');
+    }
+
+    try {
+        if (!flock($lock, LOCK_EX)) {
+            throw new RuntimeException('не удалось взять lock очереди');
+        }
+        if (is_file($path) || glob($root . '/' . $key . '.json.processing.*') !== []) {
+            return false;
+        }
+
+        $job = [
+            'project_id' => $projectId,
+            'iid' => $iid,
+            'trigger' => $trigger,
+            'sha' => $sha,
+            'provider' => (string) ($cfg['ai_provider'] ?? ''),
+            'created_at' => date('c'),
+            'attempts' => 0,
+        ];
+        $tmp = $root . '/.' . $key . '.' . getmypid() . '.' . bin2hex(random_bytes(4)) . '.tmp';
+        $encoded = json_encode($job, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($encoded === false || @file_put_contents($tmp, $encoded) === false || !@rename($tmp, $path)) {
+            @unlink($tmp);
+
+            throw new RuntimeException('не удалось записать job: ' . $path);
+        }
+        log_line($cfg, sprintf('queued %s trigger=%s', $key, $trigger));
+
+        return true;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+/**
+ * Вернуть в очередь job'ы, чей воркер умер (processing старше queue_stale).
+ *
+ * @param array<string, mixed> $cfg
+ */
+function queue_recover_stale(array $cfg, string $root): void
+{
+    $stale = max(60, (int) ($cfg['queue_stale'] ?? 3600));
+    foreach (glob($root . '/*.json.processing.*') ?: [] as $file) {
+        $mtime = @filemtime($file);
+        if ($mtime === false || $mtime >= time() - $stale) {
+            continue;
+        }
+        $original = (string) preg_replace('/\.processing\..*$/', '', basename($file));
+        $target = $root . '/' . $original;
+        if (!is_file($target)) {
+            @rename($file, $target);
+            log_line($cfg, 'queue: вернул зависший job ' . $original);
+        } else {
+            @unlink($file);
+        }
+    }
+}
+
+/**
+ * Забрать один job: атомарный rename в .processing.
+ *
+ * @param array<string, mixed> $cfg
+ * @return array{0:string, 1:array<string, mixed>}|null
+ */
+function queue_claim(array $cfg): ?array
+{
+    $root = queue_root($cfg);
+    queue_recover_stale($cfg, $root);
+
+    $files = glob($root . '/*.json') ?: [];
+    sort($files);
+    $host = (string) (gethostname() ?: 'host');
+    foreach ($files as $path) {
+        $claimed = $path . '.processing.' . $host . '.' . getmypid();
+        if (!@rename($path, $claimed)) {
+            continue;
+        }
+        $job = read_json_file($claimed);
+        if ($job === null) {
+            @unlink($claimed);
+            continue;
+        }
+
+        return [$claimed, $job];
+    }
+
+    return null;
+}
+
+function queue_done(string $claimed): void
+{
+    @unlink($claimed);
+}
+
+/**
+ * @param array<string, mixed> $cfg
+ * @param array<string, mixed> $job
+ */
+function queue_failed(array $cfg, string $claimed, array $job, string $error): void
+{
+    $root = dirname($claimed);
+    $attempts = (int) ($job['attempts'] ?? 0) + 1;
+    $retries = max(0, (int) ($cfg['job_retries'] ?? 2));
+    $job['attempts'] = $attempts;
+    $job['last_error'] = mb_substr($error, 0, 500);
+    $original = (string) preg_replace('/\.processing\..*$/', '', basename($claimed));
+
+    if ($attempts <= $retries) {
+        $encoded = json_encode($job, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($encoded !== false && @file_put_contents($claimed, $encoded) !== false) {
+            @rename($claimed, $root . '/' . $original);
+        } else {
+            @unlink($claimed);
+        }
+        log_line($cfg, sprintf('queue: retry %d/%d %s: %s', $attempts, $retries, $original, $job['last_error']));
+
+        return;
+    }
+
+    $failed = ensure_dir($root . '/.failed');
+    @rename($claimed, $failed . '/' . $original . '.' . time() . '.json');
+    log_line($cfg, 'queue: failed ' . $original . ': ' . $job['last_error']);
+}
+
+/**
+ * Обработчик очереди: --worker (цикл) или --worker-once (один проход).
+ *
+ * @param array<string, mixed> $cfg
+ */
+function worker_loop(array $cfg, bool $once = false): int
+{
+    $root = queue_root($cfg);
+    $poll = max(1, (int) ($cfg['worker_poll_interval'] ?? 5));
+    $maxJobs = max(0, (int) ($cfg['worker_max_jobs'] ?? 0));
+    $processed = 0;
+
+    log_line($cfg, sprintf(
+        'worker start queue=%s once=%s pid=%d',
+        $root,
+        $once ? 'yes' : 'no',
+        getmypid()
+    ));
+
+    while (true) {
+        $claimed = queue_claim($cfg);
+        if ($claimed === null) {
+            if ($once) {
+                return 0;
+            }
+            sleep($poll);
+            continue;
+        }
+
+        [$path, $job] = $claimed;
+        $projectId = (int) ($job['project_id'] ?? 0);
+        $iid = (int) ($job['iid'] ?? 0);
+        $trigger = (string) ($job['trigger'] ?? 'queued');
+        $providerName = trim((string) ($job['provider'] ?? ''));
+
+        if ($projectId <= 0 || $iid <= 0) {
+            queue_done($path);
+            continue;
+        }
+
+        try {
+            log_line($cfg, sprintf(
+                'worker job mr=!%d trigger=%s attempt=%d',
+                $iid,
+                $trigger,
+                (int) ($job['attempts'] ?? 0) + 1
+            ));
+            $result = review_now($cfg, $projectId, $iid, $trigger, $providerName !== '' ? $providerName : null);
+            queue_done($path);
+            log_line($cfg, 'worker done ' . $result['status']);
+        } catch (Throwable $e) {
+            log_line($cfg, 'worker ERROR mr=!' . $iid . ': ' . $e->getMessage());
+            queue_failed($cfg, $path, $job, $e->getMessage());
+        }
+
+        $processed++;
+        if ($maxJobs > 0 && $processed >= $maxJobs) {
+            return 0;
+        }
+    }
 }
 
 // ================================= WEBHOOK ================================
@@ -1905,6 +2151,7 @@ function handle_webhook(array $cfg): void
         $deliveryId = request_header('X-Gitlab-Event-UUID');
     }
     if (already_seen($cfg, $deliveryId)) {
+        log_line($cfg, 'duplicate delivery id=' . $deliveryId . ' ignored');
         respond(204);
     }
 
@@ -1929,7 +2176,11 @@ function handle_webhook(array $cfg): void
         $reason
     ));
 
-    // Отвечаем сразу: ревью занимает десятки секунд.
+    // Отвечаем сразу: ревью занимает десятки секунд. ignore_user_abort()
+    // ставим ДО ответа, иначе при SAPI без fastcgi_finish_request (mod_php)
+    // скрипт может быть убит сразу после закрытия соединения.
+    ignore_user_abort(true);
+    set_time_limit(0);
     respond_async(202, 'accepted');
 
     if (!$run) {
@@ -1940,8 +2191,18 @@ function handle_webhook(array $cfg): void
         return;
     }
 
-    ignore_user_abort(true);
-    set_time_limit(0);
+    if (queue_ready($cfg)) {
+        $attributes = is_array($mr) ? $mr : [];
+        $sha = (string) ($attributes['last_commit']['id'] ?? $attributes['sha'] ?? '');
+        try {
+            $queued = queue_enqueue($cfg, $projectId, $iid, $reason, $sha);
+            log_line($cfg, $queued ? 'queue: job added' : 'queue: job already pending');
+        } catch (Throwable $e) {
+            log_line($cfg, 'ERROR queue: ' . $e->getMessage());
+        }
+
+        return;
+    }
 
     try {
         log_line($cfg, sprintf(
@@ -1950,7 +2211,8 @@ function handle_webhook(array $cfg): void
             $reason,
             provider_label($cfg)
         ));
-        log_line($cfg, 'review done ' . review_now($cfg, $projectId, $iid, $reason));
+        $result = review_now($cfg, $projectId, $iid, $reason);
+        log_line($cfg, 'review done ' . $result['status']);
     } catch (Throwable $e) {
         log_line($cfg, 'ERROR ' . $e->getMessage());
         if ((bool) $cfg['post_note']) {
@@ -1975,19 +2237,33 @@ function cli_usage(): string
 {
     return <<<'TXT'
 Использование:
-  php gitlab-mr-review.php --project=42 --mr=17 [--provider=openai]
+  php gitlab-mr-review.php --project=42 --mr=17 [--provider=openai] [--no-post]
       Принудительно проверить MR (нужны gitlab_token и api_key провайдера).
+      Текст ревью печатается в stdout; --no-post — только показать, в MR не писать.
 
   php gitlab-mr-review.php --payload=examples/mr-open.json [--diffs=examples/diffs.json] --dry-run
       Прогнать решение по сохранённому payload и напечатать промпт. Без сети.
 
-  php gitlab-mr-review.php --list-providers
+  php gitlab-mr-review.php --payload=examples/mr-open.json [--diffs=examples/diffs.json] [--no-post]
+      Ревью по payload через GitLab API (project.id и object_attributes.iid из файла).
+
+  php gitlab-mr-review.php --check [--provider=имя] [--omp-bin=ПУТЬ] [--workspace=КАТАЛОГ]
+      Проверить конфиг, PHP-расширения, провайдера, OMP и каталоги. Без сети.
+
+  php gitlab-mr-review.php --worker [--queue=КАТАЛОГ]
+      Обрабатывать очередь ревью (queue_dir или --queue). --worker-once — один проход.
+
+  php gitlab-mr-review.php --list-providers [--provider=имя]
       Показать настроенных провайдеров и выбранного по умолчанию.
 
-  php gitlab-mr-review.php --help
+  php gitlab-mr-review.php --help | --version
 
-Провайдер: 'ai_provider' в config.php или --provider=имя. Сейчас из коробки
-настроен только DeepSeek, остальные добавляются в 'providers' (config.php).
+Параметры: --project=ID --mr=IID --provider=ИМЯ --payload=ФАЙЛ --diffs=ФАЙЛ
+            --omp-bin=ПУТЬ --workspace=КАТАЛОГ --mirrors=КАТАЛОГ --queue=КАТАЛОГ
+            --dry-run --no-post --check --list-providers --worker --worker-once
+            --help --version
+
+Провайдер по умолчанию: 'ai_provider' в config.php (или AI_PROVIDER в окружении).
 
 TXT;
 }
@@ -2014,9 +2290,9 @@ function provider_brief(array $cfg, ?string $name = null): string
 /**
  * @param array<string, mixed> $cfg
  */
-function providers_report(array $cfg): string
+function providers_report(array $cfg, ?string $name = null): string
 {
-    $active = (string) ($cfg['ai_provider'] ?? 'deepseek');
+    $active = $name ?? (string) ($cfg['ai_provider'] ?? 'deepseek');
     $lines = ['Провайдеры (активный помечен *):'];
 
     foreach (is_array($cfg['providers'] ?? null) ? $cfg['providers'] : [] as $name => $provider) {
@@ -2057,15 +2333,244 @@ function providers_report(array $cfg): string
     return implode("\n", $lines);
 }
 
+/**
+ * Прочитать JSON-файл в массив; null — файл недоступен или это не JSON-объект/массив.
+ *
+ * @return array<mixed>|null
+ */
+function read_json_file(string $path): ?array
+{
+    $raw = @file_get_contents($path);
+    if (!is_string($raw)) {
+        return null;
+    }
+    $decoded = json_decode($raw, true);
+
+    return is_array($decoded) ? $decoded : null;
+}
+
+/**
+ * Диагностика установки без сетевых запросов (--check).
+ *
+ * @param array<string, mixed> $cfg
+ */
+function doctor(array $cfg, ?string $providerName = null): int
+{
+    $failures = 0;
+    $warnings = 0;
+
+    $say = static function (string $level, string $message): void {
+        echo '[' . $level . '] ' . $message . "\n";
+    };
+    $ok = static function (string $message) use ($say): void {
+        $say('ok', $message);
+    };
+    $warn = static function (string $message) use ($say, &$warnings): void {
+        $warnings++;
+        $say('warn', $message);
+    };
+    $fail = static function (string $message) use ($say, &$failures): void {
+        $failures++;
+        $say('fail', $message);
+    };
+
+    if (PHP_VERSION_ID < 80000) {
+        $fail('нужен PHP 8.0+, сейчас ' . PHP_VERSION);
+    } else {
+        $ok('PHP ' . PHP_VERSION);
+    }
+
+    foreach (['curl', 'mbstring'] as $extension) {
+        if (extension_loaded($extension)) {
+            $ok('ext-' . $extension);
+        } else {
+            $fail('нет расширения ext-' . $extension);
+        }
+    }
+
+    if (is_file(__DIR__ . '/config.php')) {
+        $ok('config.php найден');
+    } else {
+        $warn('config.php не найден — используются значения по умолчанию и переменные окружения');
+    }
+
+    $gitlabUrl = trim((string) ($cfg['gitlab_url'] ?? ''));
+    if ($gitlabUrl === '' || !preg_match('#^https?://#i', $gitlabUrl)) {
+        $fail('gitlab_url не задан или не http(s): ' . ($gitlabUrl !== '' ? $gitlabUrl : '(пусто)'));
+    } elseif (str_contains($gitlabUrl, 'example.com')) {
+        $warn('gitlab_url выглядит как заглушка: ' . $gitlabUrl);
+    } else {
+        $ok('gitlab_url=' . $gitlabUrl);
+    }
+
+    if (trim((string) ($cfg['gitlab_token'] ?? '')) === '') {
+        $fail('gitlab_token пуст — GitLab API вернёт 401');
+    } else {
+        $ok('gitlab_token задан');
+    }
+
+    if ((string) ($cfg['webhook_signing_token'] ?? '') !== '') {
+        $ok('подпись вебхука: signing token');
+    } elseif ((string) ($cfg['webhook_legacy_secret'] ?? '') !== '') {
+        $ok('подпись вебхука: legacy secret token');
+    } else {
+        $warn('webhook_signing_token и webhook_legacy_secret пусты — вебхук принимает запросы без проверки подписи');
+    }
+
+    $activeDriver = '';
+    try {
+        $provider = active_provider($cfg, $providerName);
+        $activeDriver = (string) $provider['driver'];
+        if ($activeDriver === 'omp_cli') {
+            $ok(sprintf('провайдер %s (%s): omp, модель %s', $provider['name'], $provider['label'], $provider['model']));
+        } else {
+            $ok(sprintf(
+                'провайдер %s (%s): %s, модель %s, ключ %s',
+                $provider['name'],
+                $provider['label'],
+                $provider['base_url'],
+                $provider['model'],
+                $provider['api_key'] === '' ? 'не задан' : 'задан'
+            ));
+        }
+    } catch (RuntimeException $e) {
+        $fail('провайдер: ' . $e->getMessage());
+    }
+
+    foreach (['log_file' => 'лог', 'seen_file' => 'dedup-файл'] as $key => $label) {
+        $path = (string) ($cfg[$key] ?? '');
+        if ($path === '') {
+            $fail($label . ': путь не задан');
+            continue;
+        }
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            $fail($label . ': каталог не существует: ' . $dir);
+        } elseif (is_file($path) ? !is_writable($path) : !is_writable($dir)) {
+            $fail($label . ': нет прав на запись: ' . $path);
+        } else {
+            $ok($label . ': ' . $path);
+        }
+    }
+
+    if ($activeDriver === 'omp_cli') {
+        $bin = trim((string) ($cfg['omp_bin'] ?? ''));
+        $resolved = resolve_executable($bin);
+        if ($resolved === null) {
+            $fail('omp_bin: не найден исполняемый файл: ' . ($bin !== '' ? $bin : '(пусто)'));
+        } else {
+            $ok('omp_bin: ' . $resolved);
+            [$code, $out, $err] = proc_run([$resolved, '--version'], null, null, [], 15);
+            if ($code !== 0) {
+                $fail('omp --version: код ' . $code . ': ' . mb_substr(trim($err !== '' ? $err : $out), 0, 200));
+            } else {
+                $ok('omp: ' . mb_substr(trim($out), 0, 120));
+            }
+        }
+
+        $workspace = trim((string) ($cfg['workspace_dir'] ?? ''));
+        if ($workspace === '') {
+            $fail('workspace_dir не задан — драйвер omp_cli не сможет сделать checkout');
+        } else {
+            try {
+                $real = ensure_dir($workspace);
+                $ok('workspace_dir: ' . $real);
+                if (path_inside($real, __DIR__)) {
+                    $warn('workspace_dir внутри каталога скрипта (docroot) — лучше вынести');
+                }
+            } catch (Throwable $e) {
+                $fail('workspace_dir: ' . $e->getMessage());
+            }
+        }
+
+        $mirror = trim((string) ($cfg['mirror_dir'] ?? ''));
+        if ($mirror !== '') {
+            try {
+                $real = ensure_dir($mirror);
+                $ok('mirror_dir: ' . $real);
+                if (path_inside($real, __DIR__)) {
+                    $warn('mirror_dir внутри каталога скрипта (docroot) — лучше вынести');
+                }
+            } catch (Throwable $e) {
+                $fail('mirror_dir: ' . $e->getMessage());
+            }
+        }
+
+        if (trim((string) ($cfg['repo_url'] ?? '')) !== '') {
+            $ok('repo_url: ' . $cfg['repo_url'] . ' (переопределяет GitLab API)');
+        }
+    }
+
+    $queue = trim((string) ($cfg['queue_dir'] ?? ''));
+    if ($queue === '') {
+        $warn('queue_dir пуст — ревью идёт в запросе вебхука; для воркера задайте каталог');
+    } else {
+        try {
+            $real = ensure_dir($queue);
+            $ok('queue_dir: ' . $real);
+        } catch (Throwable $e) {
+            $fail('queue_dir: ' . $e->getMessage());
+        }
+    }
+
+    if (trim((string) ($cfg['note_marker'] ?? '')) === '') {
+        $warn('note_marker пуст — повторные ревью будут дублировать комментарий');
+    }
+
+    $plural = static function (int $count, string $one, string $few, string $many): string {
+        $mod100 = abs($count) % 100;
+        $mod10 = $mod100 % 10;
+        if ($mod100 > 10 && $mod100 < 20) {
+            return $many;
+        }
+        if ($mod10 > 1 && $mod10 < 5) {
+            return $few;
+        }
+
+        return $mod10 === 1 ? $one : $many;
+    };
+
+    printf(
+        "\nИтог: %d %s, %d %s%s\n",
+        $failures,
+        $plural($failures, 'ошибка', 'ошибки', 'ошибок'),
+        $warnings,
+        $plural($warnings, 'предупреждение', 'предупреждения', 'предупреждений'),
+        $failures === 0 ? '' : ' — исправьте ошибки перед подключением вебхука'
+    );
+
+    return $failures > 0 ? 1 : 0;
+}
+
 function cli_main(array $argv, array $cfg): int
 {
+    $valueOptions = ['project', 'mr', 'payload', 'diffs', 'provider', 'omp-bin', 'workspace', 'mirrors', 'queue'];
+    $flags = ['help', 'version', 'dry-run', 'list-providers', 'check', 'no-post', 'worker', 'worker-once'];
+    $known = array_merge($flags, $valueOptions);
+
     $opts = [];
     foreach (array_slice($argv, 1) as $arg) {
         if (!str_starts_with($arg, '--')) {
-            continue;
+            fwrite(STDERR, "Неизвестный аргумент: {$arg}\n\n" . cli_usage());
+
+            return 2;
         }
+
         $pair = explode('=', $arg, 2);
-        $opts[substr($pair[0], 2)] = $pair[1] ?? '1';
+        $name = substr($pair[0], 2);
+        $value = $pair[1] ?? '1';
+
+        if (!in_array($name, $known, true)) {
+            fwrite(STDERR, "Неизвестный параметр: --{$name}\n\n" . cli_usage());
+
+            return 2;
+        }
+        if (in_array($name, $valueOptions, true) && ($pair[1] ?? '') === '') {
+            fwrite(STDERR, "Параметр --{$name} требует значение: --{$name}=...\n");
+
+            return 2;
+        }
+        $opts[$name] = $value;
     }
 
     if (isset($opts['help']) || $opts === []) {
@@ -2074,28 +2579,56 @@ function cli_main(array $argv, array $cfg): int
         return $opts === [] ? 1 : 0;
     }
 
+    if (isset($opts['version'])) {
+        echo 'gitlab-mr-review ' . APP_VERSION . "\n";
+
+        return 0;
+    }
+
     $dryRun = isset($opts['dry-run']);
-    $providerName = isset($opts['provider']) && $opts['provider'] !== '1' && trim($opts['provider']) !== ''
-        ? trim($opts['provider'])
-        : null;
+    $providerName = isset($opts['provider']) ? (trim($opts['provider']) ?: null) : null;
+    $noPost = isset($opts['no-post']);
+    if ($noPost) {
+        $cfg['post_note'] = false;
+    }
+
+    // CLI перекрывает config.php и env (порядок: CLI → env → config).
+    foreach (['omp-bin' => 'omp_bin', 'workspace' => 'workspace_dir', 'mirrors' => 'mirror_dir', 'queue' => 'queue_dir'] as $option => $key) {
+        if (isset($opts[$option])) {
+            $cfg[$key] = trim((string) $opts[$option]);
+        }
+    }
+
+    if (isset($opts['worker']) || isset($opts['worker-once'])) {
+        return worker_loop($cfg, isset($opts['worker-once']));
+    }
+
+    if (isset($opts['check'])) {
+        return doctor($cfg, $providerName);
+    }
 
     if (isset($opts['list-providers'])) {
-        echo providers_report($cfg), "\n";
-        try {
-            $provider = active_provider($cfg);
-            printf("Активный: %s (%s)\n", $provider['label'], $provider['name']);
-        } catch (RuntimeException $e) {
-            fwrite(STDERR, 'Внимание: ' . $e->getMessage() . "\n");
+        $selected = $providerName ?? (string) ($cfg['ai_provider'] ?? 'deepseek');
+        echo providers_report($cfg, $selected), "\n";
+        if (isset($cfg['providers'][$selected]) && is_array($cfg['providers'][$selected])) {
+            printf("Активный: %s (%s)\n", provider_label($cfg, $selected), $selected);
+        } else {
+            fwrite(STDERR, sprintf(
+                "Ошибка: провайдер \"%s\" не настроен. Доступны: %s\n",
+                $selected,
+                implode(', ', array_keys(is_array($cfg['providers'] ?? null) ? $cfg['providers'] : [])) ?: '(ни одного)'
+            ));
+
+            return 1;
         }
 
         return 0;
     }
 
     if (isset($opts['payload'])) {
-        $json = @file_get_contents($opts['payload']);
-        $payload = is_string($json) ? json_decode($json, true) : null;
-        if (!is_array($payload)) {
-            fwrite(STDERR, "Не удалось прочитать payload: {$opts['payload']}\n");
+        $payload = read_json_file($opts['payload']);
+        if ($payload === null) {
+            fwrite(STDERR, "Не удалось прочитать payload как JSON-объект: {$opts['payload']}\n");
 
             return 2;
         }
@@ -2107,38 +2640,80 @@ function cli_main(array $argv, array $cfg): int
             return 0;
         }
 
+        $mr = is_array($payload['object_attributes'] ?? null) ? $payload['object_attributes'] : [];
         $diffs = [];
         if (isset($opts['diffs'])) {
-            $json = @file_get_contents($opts['diffs']);
-            $decoded = is_string($json) ? json_decode($json, true) : null;
-            if (is_array($decoded)) {
-                $diffs = $decoded;
+            $decodedDiffs = read_json_file($opts['diffs']);
+            if ($decodedDiffs === null) {
+                fwrite(STDERR, "Внимание: не удалось прочитать diff-файл как JSON-массив: {$opts['diffs']}\n");
+            } else {
+                $diffs = $decodedDiffs;
             }
         }
 
         if ($dryRun) {
-            [$system, $user] = build_prompt($cfg, is_array($payload['object_attributes'] ?? null) ? $payload['object_attributes'] : [], $diffs);
+            if ((bool) $cfg['require_description'] && trim((string) ($mr['description'] ?? '')) === '') {
+                echo "Внимание: описание MR пустое — в реальном прогоне ревью не запустится,"
+                    . " а в MR будет просьба добавить описание.\n";
+            }
+            [$system, $user] = build_prompt($cfg, $mr, $diffs);
             echo "----- SYSTEM -----\n", $system, "\n----- USER -----\n", $user, "\n";
+            printf(
+                "----- размер: system %d, user %d символов, файлов %d -----\n",
+                mb_strlen($system),
+                mb_strlen($user),
+                count($diffs)
+            );
 
             return 0;
         }
 
         $projectId = (int) ($payload['project']['id'] ?? 0);
-        $iid = (int) ($payload['object_attributes']['iid'] ?? 0);
-        echo review_now($cfg, $projectId, $iid, $reason, $providerName), "\n";
+        $iid = (int) ($mr['iid'] ?? 0);
+        if ($projectId <= 0 || $iid <= 0) {
+            fwrite(STDERR, "В payload нет project.id или object_attributes.iid — ревью через API невозможно.\n");
+
+            return 2;
+        }
+
+        $result = review_now($cfg, $projectId, $iid, $reason, $providerName);
+        echo 'статус: ', $result['status'], "\n";
+        if ($result['review'] !== '') {
+            echo $noPost ? "\n--- ревью (не опубликовано) ---\n" : "\n--- ревью (опубликовано в MR) ---\n";
+            echo $result['review'], "\n";
+        }
 
         return 0;
     }
 
-    if (isset($opts['project'], $opts['mr'])) {
+    if (isset($opts['project']) || isset($opts['mr'])) {
+        if (!isset($opts['project'], $opts['mr'])) {
+            fwrite(STDERR, "Нужны оба параметра: --project=ID и --mr=IID\n");
+
+            return 2;
+        }
+
         $projectId = (int) $opts['project'];
         $iid = (int) $opts['mr'];
+        if ($projectId <= 0 || $iid <= 0) {
+            fwrite(STDERR, "Ожидаются положительные числа: --project=42 --mr=17\n");
+
+            return 2;
+        }
+
         if ($dryRun) {
-            echo 'dry-run: сетевые запросы пропущены, ', provider_brief($cfg, $providerName), "\n";
+            echo 'dry-run: сетевые запросы пропущены. Промпт без сети: --payload=... --diffs=... --dry-run',
+                "\n";
 
             return 0;
         }
-        echo review_now($cfg, $projectId, $iid, 'manual', $providerName), "\n";
+
+        $result = review_now($cfg, $projectId, $iid, 'manual', $providerName);
+        echo 'статус: ', $result['status'], "\n";
+        if ($result['review'] !== '') {
+            echo $noPost ? "\n--- ревью (не опубликовано) ---\n" : "\n--- ревью (опубликовано в MR) ---\n";
+            echo $result['review'], "\n";
+        }
 
         return 0;
     }
@@ -2150,13 +2725,30 @@ function cli_main(array $argv, array $cfg): int
 
 // ================================= DISPATCH ================================
 
-if (PHP_SAPI === 'cli') {
-    try {
-        exit(cli_main($argv, $CONFIG));
-    } catch (RuntimeException $e) {
-        fwrite(STDERR, 'Ошибка: ' . $e->getMessage() . "\n");
-        exit(2);
+/**
+ * Запущен ли скрипт напрямую (а не подключён require'ом из тестов).
+ */
+function cli_invoked_directly(): bool
+{
+    $script = (string) ($_SERVER['SCRIPT_FILENAME'] ?? ($_SERVER['argv'][0] ?? ''));
+    $self = realpath(__FILE__);
+    $entry = realpath($script);
+    if ($self === false || $entry === false) {
+        return false;
     }
+
+    return $self === $entry || (PHP_OS_FAMILY === 'Windows' && strcasecmp($self, $entry) === 0);
 }
 
-handle_webhook($CONFIG);
+if (PHP_SAPI === 'cli') {
+    if (cli_invoked_directly()) {
+        try {
+            exit(cli_main($argv, $CONFIG));
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Ошибка: ' . $e->getMessage() . "\n");
+            exit(2);
+        }
+    }
+} else {
+    handle_webhook($CONFIG);
+}
