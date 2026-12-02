@@ -94,7 +94,10 @@ return [
     // 'worker_poll_interval' => 5,
     // 'job_retries' => 2,
 
+    // Подпись вебхука: GitLab 19+ — signing token (whsec_...).
     'webhook_signing_token' => 'whsec_xxxxxxxxxxxxxxxxxxxx',
+    // Для старых GitLab вместо signing token — обычный Secret token:
+    // 'webhook_legacy_secret' => 'xxxxxxxxxxxxxxxxxxxx',
 
     // Дополнительно можно переопределить:
     // 'post_note' => true,
@@ -103,4 +106,10 @@ return [
     // 'max_file_diff_chars' => 20000,
     // 'note_marker' => '<!-- deepseek-review -->', // не меняйте без нужды:
     //                                              // по нему находится старый комментарий
+    //
+    // Лог и dedup-файл лучше держать вне docroot (каталог должен быть
+    // доступен на запись пользователю php-fpm):
+    // 'log_file' => '/var/log/gitlab-mr-review/app.log',
+    // 'seen_file' => '/var/lib/gitlab-mr-review/seen.json',
+    // 'seen_limit' => 500,
 ];
